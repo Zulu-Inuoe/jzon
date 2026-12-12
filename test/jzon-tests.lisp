@@ -236,6 +236,13 @@
 (test parse-g-clef
   (is (string= #.(string (code-char #x1D11E)) (parse "\"\\uD834\\uDD1E\""))))
 
+(test parse-surrogate-pairs-past-plane-1
+  (is (string= #.(string (code-char #x20000)) (parse "\"\\uD840\\uDC00\"")))
+  (is (string= #.(string (code-char #x10FFFF)) (parse "\"\\uDBFF\\uDFFF\"")))
+  (loop :for hi :from #xD800 :to #xDBFF
+        :for code := (+ #x10000 (ash (- hi #xD800) 10))
+        :do (is (= code (char-code (char (parse (format nil "\"\\u~4,'0X\\uDC00\"" hi)) 0))))))
+
 (test parses-arrays
   (is (equalp #() (parse "[]")))
   (is (equalp #(1 2 3) (parse "[1, 2, 3]"))))
