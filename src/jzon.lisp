@@ -266,7 +266,7 @@ see `json-atom'"
            (let ((lo (%read-code-point)))
              (unless (<= #xDC00 lo #xDFFF)
                (%raise 'json-parse-error pos "Unexpected UTF-16 surrogate pair: ~4,'0X and ~4,'0X" hi lo))
-             (logior  #x10000 (ash (- hi #xD800) 10) (- lo #xDC00))))
+             (+ #x10000 (ash (- hi #xD800) 10) (- lo #xDC00))))
          code-point)))))
 
 (defun %read-json-string (step pos string-accum max-string-length base-string-p)
