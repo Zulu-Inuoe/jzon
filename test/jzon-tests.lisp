@@ -94,6 +94,20 @@
 (defun not-simple (vector)
   (make-array (length vector) :element-type (array-element-type vector) :fill-pointer t :initial-contents vector))
 
+(defun ustring (&rest parts)
+  "Concatenate `parts': strings as they are, integers as code points.
+ Where `char-code-limit' is below #x110000 (ABCL), a code point past it becomes its surrogate pair."
+  (with-output-to-string (s)
+    (dolist (part parts)
+      (etypecase part
+        (string (write-string part s))
+        (integer
+         (if (< part char-code-limit)
+             (write-char (code-char part) s)
+             (let ((offset (- part #x10000)))
+               (write-char (code-char (+ #xD800 (ash offset -10))) s)
+               (write-char (code-char (+ #xDC00 (logand offset #x3FF))) s))))))))
+
 (defmacro bits-double-float (x)
   #-ecl
   `(org.shirakumo.float-features:bits-double-float ,x)
@@ -234,14 +248,35 @@
   (is (= (bits-double-float #x0000000000000001) (parse "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005"))))
 
 (test parse-g-clef
-  (is (string= #.(string (code-char #x1D11E)) (parse "\"\\uD834\\uDD1E\""))))
+  (is (string= (ustring #x1D11E) (parse "\"\\uD834\\uDD1E\""))))
 
 (test parse-surrogate-pairs-past-plane-1
-  (is (string= #.(string (code-char #x20000)) (parse "\"\\uD840\\uDC00\"")))
-  (is (string= #.(string (code-char #x10FFFF)) (parse "\"\\uDBFF\\uDFFF\"")))
+  (is (string= (ustring #x20000) (parse "\"\\uD840\\uDC00\"")))
+  (is (string= (ustring #x10FFFF) (parse "\"\\uDBFF\\uDFFF\"")))
   (loop :for hi :from #xD800 :to #xDBFF
         :for code := (+ #x10000 (ash (- hi #xD800) 10))
-        :do (is (= code (char-code (char (parse (format nil "\"\\u~4,'0X\\uDC00\"" hi)) 0))))))
+        :do (is (string= (ustring code) (parse (format nil "\"\\u~4,'0X\\uDC00\"" hi))))))
+
+(test parse-astral-escapes
+  (is (string= (ustring "a" #x1D11E "b" #x1F600) (parse "\"a\\uD834\\uDD1Eb\\uD83D\\uDE00\"")))
+  (is (equalp (ph (ustring #x1D11E) (ustring #x1F600)) (parse "{\"\\uD834\\uDD1E\": \"\\uD83D\\uDE00\"}"))))
+
+(test parse-astral-utf-8
+  (let ((expected (ustring "a" #x1D11E "b" #x1F600))
+        (octets (coerce #(#x22 #x61 #xF0 #x9D #x84 #x9E #x62 #xF0 #x9F #x98 #x80 #x22) '(simple-array (unsigned-byte 8) (*)))))
+    (is (string= expected (parse octets)))
+    (is (string= expected (parse (not-simple octets))))
+    (is (string= expected (parse (flexi-streams:make-in-memory-input-stream octets))))
+    (uiop:with-temporary-file (:stream stream :pathname p :element-type '(unsigned-byte 8))
+      (write-sequence octets stream)
+      (close stream)
+      (is (string= expected (parse p)))
+      (with-parser (parser p)
+        (is (equal (list :value expected) (multiple-value-list (parse-next parser))))))))
+
+(test astral-round-trip
+  (let ((s (ustring "a" #x1D11E #x1F600 "z")))
+    (is (string= s (parse (stringify s))))))
 
 (test parses-arrays
   (is (equalp #() (parse "[]")))
@@ -337,13 +372,13 @@
       "Decimal number in inner object"))
 
 (test unicode-chars
-  (is (equalp (ph "λlambda" "💩poop")
+  (is (equalp (ph "λlambda" (ustring #x1F4A9 "poop"))
               (parse "{\"\\u03BBlambda\":\"\\ud83d\\udca9poop\"}")))
 
-  (is (equalp (ph "lambdaλ" "poop💩")
+  (is (equalp (ph "lambdaλ" (ustring "poop" #x1F4A9))
               (parse "{\"lambda\\u03BB\":\"poop\\ud83d\\udca9\"}")))
 
-  (is (equalp (ph "lambdaλlambda" "poop💩poop")
+  (is (equalp (ph "lambdaλlambda" (ustring "poop" #x1F4A9 "poop"))
               (parse "{\"lambda\\u03BBlambda\":\"poop\\ud83d\\udca9poop\"}"))))
 
 (test signals-eof-in-unicode-escape
@@ -483,14 +518,14 @@
   (is (= 42 (parse (span "42moregarbage" :end 2))))
   (is (= 42 (parse (span "garbage42moregarbage" :start 7 :end 9))))
   (is (string= "hello" (parse (span "garbage\"hello\"moregarbage" :start 7 :end 14))))
-  (is (string= "Poop:💩" (parse (span "garbage\"Poop:\\uD83D\\uDCA9\"moregarbage" :start 7 :end 26)))))
+  (is (string= (ustring "Poop:" #x1F4A9) (parse (span "garbage\"Poop:\\uD83D\\uDCA9\"moregarbage" :start 7 :end 26)))))
 
 (test parse-accepts-string-span
   (is (= 42 (parse (span (not-simple "garbage42") :start 7))))
   (is (= 42 (parse (span (not-simple "42moregarbage") :end 2))))
   (is (= 42 (parse (span (not-simple "garbage42moregarbage") :start 7 :end 9))))
   (is (string= "hello" (parse (span (not-simple "garbage\"hello\"moregarbage") :start 7 :end 14))))
-  (is (string= "Poop:💩" (parse (span (not-simple "garbage\"Poop:\\uD83D\\uDCA9\"moregarbage") :start 7 :end 26)))))
+  (is (string= (ustring "Poop:" #x1F4A9) (parse (span (not-simple "garbage\"Poop:\\uD83D\\uDCA9\"moregarbage") :start 7 :end 26)))))
 
 (test parse-accepts-simple-octet-vector-span
   (is (= 42 (parse (span (flexi-streams:string-to-octets "garbage42" :external-format :utf-8) :start 7))))
