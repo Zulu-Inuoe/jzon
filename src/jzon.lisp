@@ -239,6 +239,18 @@ see `json-atom'"
   (declare (type character c))
   (<= #x00 (char-code c) #x1F))
 
+(declaim (inline %code-point-chars))
+(defun %code-point-chars (code)
+  "Returns the character for the code point `code'.
+ Where `char-code-limit' is below #x110000 (ABCL, whose characters are UTF-16 code units),
+ a code point past it is returned as its surrogate pair: the high and the low half as two values."
+  (declare (type (integer 0 #x10FFFF) code))
+  (if (< code char-code-limit)
+      (code-char code)
+      (let ((offset (- code #x10000)))
+        (values (code-char (+ #xD800 (ash offset -10)))
+                (code-char (+ #xDC00 (logand offset #x3FF)))))))
+
 (defun %read-unicode (step pos)
   (declare (type function step pos))
   ;; refer to ECMA-404, strings.
@@ -256,7 +268,7 @@ see `json-atom'"
                                 (%raise 'json-parse-error pos "Non-digit in unicode escape code in string"))
                             0))))
     (let ((code-point (%read-code-point)))
-      (code-char
+      (%code-point-chars
        (if (<= #xD800 code-point #xDBFF)
          (let ((hi code-point))
            (let ((c (or (%step step) (%raise 'json-eof-error pos "Unexpected end of input reading low surrogate pair in string"))))
@@ -266,7 +278,7 @@ see `json-atom'"
            (let ((lo (%read-code-point)))
              (unless (<= #xDC00 lo #xDFFF)
                (%raise 'json-parse-error pos "Unexpected UTF-16 surrogate pair: ~4,'0X and ~4,'0X" hi lo))
-             (logior  #x10000 (ash (- hi #xD800) 10) (- lo #xDC00))))
+             (+ #x10000 (ash (- hi #xD800) 10) (- lo #xDC00))))
          code-point)))))
 
 (defun %read-json-string (step pos string-accum max-string-length base-string-p)
@@ -298,8 +310,13 @@ see `json-atom'"
           :do
              (when (= (fill-pointer string-accum) max-string-length)
                (%raise-limit 'json-parse-limit-error pos max-string-length "Maximum string length exceeded"))
-             (let ((interpreted (interpret next step pos)))
+             (multiple-value-bind (interpreted low) (interpret next step pos)
                (vector-push-extend interpreted string-accum)
+               (when low
+                 ;; Low half of a surrogate pair (see `%code-point-chars')
+                 (when (= (fill-pointer string-accum) max-string-length)
+                   (%raise-limit 'json-parse-limit-error pos max-string-length "Maximum string length exceeded"))
+                 (vector-push-extend low string-accum))
                (when (and base-string-p (not (typep interpreted 'base-char)))
                  (setf base-string-p nil)))
           :finally (return (if (zerop (fill-pointer string-accum))
@@ -504,10 +521,10 @@ see `json-atom'"
                         ((< u1 #xf8)
                           (if (or (> u1 #xf4) (and (= u1 #xf4) (> u2 #x8f)))
                             (error "Character out of range in UTF-8 sequence.")
-                            (code-char (logior (ash (logand u1 #x07) 18)
-                                               (ash (logxor u2 #x80) 12)
-                                               (ash (logxor u3 #x80) 6)
-                                               (ash (logxor u4 #x80) 0)))))
+                            (%code-point-chars (logior (ash (logand u1 #x07) 18)
+                                                       (ash (logxor u2 #x80) 12)
+                                                       (ash (logxor u3 #x80) 6)
+                                                       (ash (logxor u4 #x80) 0)))))
                         ;; from here on we'll be getting either
                         ;; invalid continuation bytes or overlong
                         ;; 5-byte or 6-byte sequences.
@@ -529,13 +546,22 @@ see `json-atom'"
                (declare (type (integer 1 (#.array-dimension-limit)) max-string-length))
                (let ((i start))
                  (declare (type (integer 0 #.array-dimension-limit) i))
-                 (let* ((consume-octet (lambda () (if (< i end) (aref in (shiftf i (1+ i))) (error "End of data while in UTF-8 sequence."))))
-                        (step (lambda () (when (< i end) (%utf-8-decode (aref in (shiftf i (1+ i))) consume-octet))))
-                        (pos (lambda () (%calc-pos step (- (shiftf i start) start))))
+                 (let* ((low nil)
+                        (consume-octet (lambda () (if (< i end) (aref in (shiftf i (1+ i))) (error "End of data while in UTF-8 sequence."))))
+                        (step (lambda ()
+                                (if low
+                                    (shiftf low nil)
+                                    (when (< i end)
+                                      (multiple-value-bind (char low-half) (%utf-8-decode (aref in (shiftf i (1+ i))) consume-octet)
+                                        (setf low low-half)
+                                        char)))))
+                        (pos (lambda () (setf low nil) (%calc-pos step (- (shiftf i start) start))))
                         (read-string (let ((string-accum (make-array (min 256 (1- array-dimension-limit)) :element-type 'character :adjustable t :fill-pointer 0)))
                                        (lambda ()
                                          (setf (fill-pointer string-accum) 0)
                                          (%read-json-string step pos string-accum max-string-length t)))))
+                   ;; Low half of a surrogate pair still to return (see `%code-point-chars')
+                   (declare (type (or null character) low))
                    (values step read-string pos))))))
   (def-make-ub8-fns %make-fns-simple-array-ub8 (simple-array (unsigned-byte 8) (*)))
   (def-make-ub8-fns %make-fns-array-ub8 (and (array (unsigned-byte 8) (*)) (not (simple-array (unsigned-byte 8) (*))))))
@@ -543,10 +569,19 @@ see `json-atom'"
 (defun %make-fns-binary-stream (in max-string-length)
   (declare (type stream in))
   (declare (type (integer 1 (#.array-dimension-limit)) max-string-length))
-  (let* ((consume-octet (lambda () (or (read-byte in nil nil)
+  (let* ((low nil)
+         (consume-octet (lambda () (or (read-byte in nil nil)
                                        (error "End of data while in UTF-8 sequence."))))
-         (step (lambda () (let ((u1 (read-byte in nil nil))) (when u1 (%utf-8-decode u1 consume-octet)))))
+         (step (lambda ()
+                 (if low
+                     (shiftf low nil)
+                     (let ((u1 (read-byte in nil nil)))
+                       (when u1
+                         (multiple-value-bind (char low-half) (%utf-8-decode u1 consume-octet)
+                           (setf low low-half)
+                           char))))))
          (pos (lambda ()
+                (setf low nil)
                 (let ((n (ignore-errors (file-position in))))
                   (if (and n (ignore-errors (file-position in 0)))
                     (multiple-value-bind (line col) (%calc-pos step n)
@@ -557,6 +592,8 @@ see `json-atom'"
                         (lambda ()
                           (setf (fill-pointer string-accum) 0)
                           (%read-json-string step pos string-accum max-string-length t)))))
+    ;; Low half of a surrogate pair still to return (see `%code-point-chars')
+    (declare (type (or null character) low))
     (values step read-string pos)))
 
 (defun %make-fns-stream (in max-string-length)
@@ -578,6 +615,14 @@ see `json-atom'"
     (values step
             read-string
             pos)))
+
+(defun %open-json-file (pathname)
+  "Open `pathname' for reading JSON.
+ Where `char-code-limit' is below #x110000 (ABCL), open it as octets and decode the UTF-8 ourselves:
+ the implementation's UTF-8 file streams do not decode 4-octet sequences to surrogate pairs."
+  (if (< char-code-limit #x110000)
+      (open pathname :direction :input :element-type '(unsigned-byte 8))
+      (open pathname :direction :input :external-format :utf-8 :element-type 'character)))
 
 (defstruct (%parser-state
              (:constructor %make-parser-state)
@@ -697,7 +742,7 @@ see `close-parser'"
   (multiple-value-bind (input close-action)
       (typecase in
         (pathname
-          (let ((f (open in :direction :input :external-format :utf-8 :element-type 'character)))
+          (let ((f (%open-json-file in)))
             (values f (lambda () (close f)))))
         (t (values in (lambda ()))))
     (let ((parser (make-instance 'parser))
@@ -1120,7 +1165,7 @@ see `close-parser'"
 
     (typecase in
       (pathname
-       (with-open-file (in in :direction :input :external-format :utf-8 :element-type 'character)
+       (with-open-stream (in (%open-json-file in))
          (parse in :max-depth max-depth :allow-comments allow-comments :allow-trailing-comma allow-trailing-comma :allow-multiple-content allow-multiple-content :max-string-length max-string-length :key-fn key-fn)))
       (t
         (multiple-value-bind (%step %read-string %pos) (%make-fns in max-string-length)
