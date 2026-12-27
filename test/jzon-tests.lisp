@@ -1105,6 +1105,19 @@
                    (write-properties* "24" 42
                                            "null" 'null))))))
 
+(test writer-operations-exported
+  ;; Every exported `foo*' (the `*writer*' variant) has a `foo' counterpart that
+  ;; takes the writer explicitly, and both are part of the public interface.
+  (let ((jzon (find-package '#:com.inuoe.jzon)))
+    (is (eq :external (nth-value 1 (find-symbol "WRITE-PROPERTY" jzon))))
+    (do-external-symbols (symbol jzon)
+      (let ((name (symbol-name symbol)))
+        (when (and (> (length name) 1)
+                   (char= #\* (char name (1- (length name))))
+                   (char/= #\* (char name 0)))
+          (is (eq :external (nth-value 1 (find-symbol (subseq name 0 (1- (length name))) jzon)))
+              "~S is exported but its writer-argument counterpart is not" symbol))))))
+
 (test with-writer-*-binds-writer
   (is (string= "\"hello\"" (with-output-to-string (stream)
                              (with-writer* (:stream stream)

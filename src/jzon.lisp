@@ -54,6 +54,7 @@
    ;; Writer operations
    #:begin-object
    #:write-key
+   #:write-property
    #:write-properties
    #:end-object
    #:with-object
